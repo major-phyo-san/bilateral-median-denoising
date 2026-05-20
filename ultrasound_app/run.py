@@ -16,6 +16,21 @@ QPlainTextEdit, QTableWidget {
     background-color: #252526;
     border: 1px solid #3c3c3c;
     border-radius: 4px;
+    color: #e0e0e0;
+    gridline-color: #3c3c3c;
+}
+QTableWidget::item {
+    background-color: #252526;
+    color: #e0e0e0;
+    padding: 4px;
+}
+QTableWidget::item:alternate {
+    background-color: #2a2a2b;
+    color: #e0e0e0;
+}
+QTableWidget::item:selected {
+    background-color: #3d4f6b;
+    color: #e0e0e0;
 }
 QHeaderView::section { background-color: #2d2d2d; padding: 4px; border: 1px solid #3c3c3c; }
 QPushButton {

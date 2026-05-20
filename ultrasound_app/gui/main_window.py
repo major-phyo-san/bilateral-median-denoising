@@ -32,9 +32,11 @@ from ultrasound_app.core.dataset_layout import (
     SPLITS,
     validate_dataset_root,
 )
-from ultrasound_app.core.pipeline_controller import PipelineController
+from ultrasound_app.core.pipeline_controller import BranchVerificationView, PipelineController
 
 _IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;All files (*.*)"
+
+_METRIC_ROW_LABELS = ("PSNR (dB)", "SSIM", "MSE", "Classification accuracy")
 
 
 class MainWindow(QMainWindow):
@@ -77,8 +79,8 @@ class MainWindow(QMainWindow):
         self._log_view.setPlaceholderText("Pipeline messages will appear here…")
         right_layout.addWidget(self._log_view, stretch=1)
 
-        right_layout.addWidget(QLabel("Metrics comparison (bilateral vs median)"))
-        self._metrics_table = self._build_metrics_table()
+        right_layout.addWidget(QLabel("Performance analytics (bilateral vs median)"))
+        self._metrics_table = self._build_analytics_table(include_prediction_row=False)
         right_layout.addWidget(self._metrics_table, stretch=1)
 
         splitter.addWidget(left_scroll)
@@ -136,7 +138,9 @@ class MainWindow(QMainWindow):
 
         self._btn_run_full = QPushButton("Run full analysis")
         self._btn_run_full.setDefault(True)
-        self._btn_run_full.clicked.connect(self._runner(self._controller.run_full_analysis))
+        self._btn_run_full.clicked.connect(
+            self._runner(self._controller.run_full_analysis, on_success=self._sync_metrics_table)
+        )
         layout.addWidget(self._btn_run_full)
 
         self._refresh_run_enabled_state()
@@ -180,39 +184,34 @@ class MainWindow(QMainWindow):
         self._verify_preview.setText("Preview")
         layout.addWidget(self._verify_preview)
 
-        row = QHBoxLayout()
-        row.addWidget(self._build_verify_branch_panel("Bilateral filter", "_verify_bi"))
-        row.addWidget(self._build_verify_branch_panel("Median filter", "_verify_me"))
-        layout.addLayout(row)
+        layout.addWidget(QLabel("Performance analytics (this image + last batch test accuracy)"))
+        self._verify_metrics_table = self._build_analytics_table(include_prediction_row=True)
+        layout.addWidget(self._verify_metrics_table, stretch=1)
 
         layout.addStretch()
         return page
 
-    def _build_verify_branch_panel(self, title: str, attr_prefix: str) -> QGroupBox:
-        box = QGroupBox(title)
-        grid = QGridLayout(box)
-        labels_spec = ["PSNR (dB):", "SSIM:", "MSE:", "Pregnancy prediction:"]
-        keys = ["psnr", "ssim", "mse", "prediction"]
-        for i, (spec, key) in enumerate(zip(labels_spec, keys, strict=True)):
-            grid.addWidget(QLabel(spec), i, 0)
-            val = QLabel("—")
-            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            grid.addWidget(val, i, 1)
-            setattr(self, f"{attr_prefix}_{key}", val)
-        return box
-
-    def _build_metrics_table(self) -> QTableWidget:
-        table = QTableWidget(4, 3)
+    def _build_analytics_table(self, *, include_prediction_row: bool) -> QTableWidget:
+        rows = list(_METRIC_ROW_LABELS)
+        if include_prediction_row:
+            rows.append("Pregnancy prediction")
+        table = QTableWidget(len(rows), 3)
         table.setHorizontalHeaderLabels(["Metric", "Bilateral", "Median"])
-        rows = ["PSNR (dB)", "SSIM", "MSE", "Classification accuracy"]
         for i, label in enumerate(rows):
-            table.setItem(i, 0, QTableWidgetItem(label))
+            name = QTableWidgetItem(label)
+            name.setToolTip(
+                "Classification accuracy: test-set KNN accuracy from the last batch run."
+                if label == "Classification accuracy"
+                else ""
+            )
+            table.setItem(i, 0, name)
             table.setItem(i, 1, QTableWidgetItem("—"))
             table.setItem(i, 2, QTableWidgetItem("—"))
         table.horizontalHeader().setStretchLastSection(True)
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
+        table.setMinimumHeight(160 if include_prediction_row else 140)
         return table
 
     def _create_menus(self) -> None:
@@ -249,6 +248,7 @@ class MainWindow(QMainWindow):
             return
         self._path_edit.setText(str(root.resolve()))
         self._controller.set_dataset_root(root.resolve())
+        self._reset_metrics_table()
         self._append_log(
             f"Dataset OK: {CLASS_NEGATIVE_PREG}/ & {CLASS_POSITIVE_PREG}/ "
             f"each contain {', '.join(SPLITS)}"
@@ -270,7 +270,7 @@ class MainWindow(QMainWindow):
         self._verify_path_label.setText(str(p.resolve()))
         scaled = pix.scaled(480, 320, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self._verify_preview.setPixmap(scaled)
-        self._clear_verify_branch_labels()
+        self._reset_verify_metrics_table()
         self._refresh_verify_controls()
 
     def _on_verify_image(self) -> None:
@@ -281,32 +281,65 @@ class MainWindow(QMainWindow):
         except RuntimeError as e:
             QMessageBox.warning(self, "Verify", str(e))
             return
-        b, m = result.bilateral, result.median
-        self._verify_bi_psnr.setText(b.psnr)
-        self._verify_bi_ssim.setText(b.ssim)
-        self._verify_bi_mse.setText(b.mse)
-        self._verify_bi_prediction.setText(b.prediction)
-        self._verify_me_psnr.setText(m.psnr)
-        self._verify_me_ssim.setText(m.ssim)
-        self._verify_me_mse.setText(m.mse)
-        self._verify_me_prediction.setText(m.prediction)
+        self._populate_verify_analytics_table(result.bilateral, result.median)
         self.statusBar().showMessage(f"Verified: {self._verify_image_path.name}")
-
-    def _clear_verify_branch_labels(self) -> None:
-        for attr in (
-            "_verify_bi_psnr",
-            "_verify_bi_ssim",
-            "_verify_bi_mse",
-            "_verify_bi_prediction",
-            "_verify_me_psnr",
-            "_verify_me_ssim",
-            "_verify_me_mse",
-            "_verify_me_prediction",
-        ):
-            getattr(self, attr).setText("—")
 
     def _append_log(self, message: str) -> None:
         self._log_view.appendPlainText(message)
+
+    def _reset_metrics_table(self) -> None:
+        self._fill_analytics_values(self._metrics_table, end_row_exclusive=4)
+
+    def _reset_verify_metrics_table(self) -> None:
+        self._fill_analytics_values(self._verify_metrics_table, end_row_exclusive=5)
+
+    @staticmethod
+    def _fill_analytics_values(table: QTableWidget, end_row_exclusive: int) -> None:
+        for row in range(end_row_exclusive):
+            table.setItem(row, 1, QTableWidgetItem("—"))
+            table.setItem(row, 2, QTableWidgetItem("—"))
+
+    def _sync_metrics_table(self) -> None:
+        data = self._controller.get_display_metrics()
+        if not data:
+            return
+        self._set_batch_metrics_on_table(self._metrics_table, data)
+        self._finalize_analytics_table(self._metrics_table)
+
+    @staticmethod
+    def _set_batch_metrics_on_table(table: QTableWidget, data: dict) -> None:
+        bi = data.get("bilateral", {})
+        me = data.get("median", {})
+        keys = ["psnr", "ssim", "mse", "accuracy"]
+        for row, key in enumerate(keys):
+            b_txt = bi.get(key) if bi.get(key) is not None else "—"
+            m_txt = me.get(key) if me.get(key) is not None else "—"
+            table.setItem(row, 1, QTableWidgetItem(str(b_txt)))
+            table.setItem(row, 2, QTableWidgetItem(str(m_txt)))
+
+    def _populate_verify_analytics_table(self, b: BranchVerificationView, m: BranchVerificationView) -> None:
+        t = self._verify_metrics_table
+        t.setItem(0, 1, QTableWidgetItem(b.psnr))
+        t.setItem(0, 2, QTableWidgetItem(m.psnr))
+        t.setItem(1, 1, QTableWidgetItem(b.ssim))
+        t.setItem(1, 2, QTableWidgetItem(m.ssim))
+        t.setItem(2, 1, QTableWidgetItem(b.mse))
+        t.setItem(2, 2, QTableWidgetItem(m.mse))
+        dm = self._controller.get_display_metrics()
+        if dm:
+            t.setItem(3, 1, QTableWidgetItem(str(dm["bilateral"].get("accuracy", "—"))))
+            t.setItem(3, 2, QTableWidgetItem(str(dm["median"].get("accuracy", "—"))))
+        else:
+            t.setItem(3, 1, QTableWidgetItem("—"))
+            t.setItem(3, 2, QTableWidgetItem("—"))
+        t.setItem(4, 1, QTableWidgetItem(b.prediction))
+        t.setItem(4, 2, QTableWidgetItem(m.prediction))
+        self._finalize_analytics_table(t)
+
+    @staticmethod
+    def _finalize_analytics_table(table: QTableWidget) -> None:
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
 
     def _refresh_run_enabled_state(self) -> None:
         self._btn_run_full.setEnabled(self._controller.has_dataset())
@@ -320,6 +353,8 @@ class MainWindow(QMainWindow):
                 fn()
             except RuntimeError as e:
                 QMessageBox.warning(self, "Pipeline", str(e))
+            except Exception as e:
+                QMessageBox.critical(self, "Pipeline", str(e))
             else:
                 if on_success:
                     on_success()
