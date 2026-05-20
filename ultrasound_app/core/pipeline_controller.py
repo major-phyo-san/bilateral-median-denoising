@@ -80,12 +80,14 @@ class PipelineController:
     def get_comparison_summary(self) -> str | None:
         return self._comparison_summary
 
-    def run_full_analysis(self) -> None:
+    def run_full_analysis(self, progress: Callable[[int], None] | None = None) -> None:
         self._require_dataset()
         root = self._dataset_root
         assert root is not None
 
         self._log("======== Full analysis started ========")
+        if progress:
+            progress(0)
 
         self._log("Loading images (train / validation / test)…")
         splits = load_all_splits(root, self._log)
@@ -103,26 +105,36 @@ class PipelineController:
         if len(test.images) == 0:
             raise RuntimeError("No test images found. Check class folders under test/.")
 
+        if progress:
+            progress(10)
         self._log("Preprocessing (grayscale resize)…")
         clean_train = preprocess_batch(train.images)
         clean_val = preprocess_batch(val.images)
         clean_test = preprocess_batch(test.images)
+        if progress:
+            progress(25)
 
         self._log("Denoising 1/2 — bilateral filter…")
         den_bi_train = denoise.bilateral_batch(clean_train)
         den_bi_val = denoise.bilateral_batch(clean_val)
         den_bi_test = denoise.bilateral_batch(clean_test)
+        if progress:
+            progress(45)
 
         self._log("Denoising 2/2 — median filter…")
         den_me_train = denoise.median_batch(clean_train)
         den_me_val = denoise.median_batch(clean_val)
         den_me_test = denoise.median_batch(clean_test)
+        if progress:
+            progress(60)
 
         self._log("Feature extraction (per filter branch)…")
         X_bi_tr = features.extract_features_matrix(den_bi_train)
         X_bi_te = features.extract_features_matrix(den_bi_test)
         X_me_tr = features.extract_features_matrix(den_me_train)
         X_me_te = features.extract_features_matrix(den_me_test)
+        if progress:
+            progress(75)
         y_tr = train.labels
         y_te = test.labels
 
@@ -143,6 +155,8 @@ class PipelineController:
         )
         self._knn_bi.fit(X_bi_tr, y_tr)
         self._knn_me.fit(X_me_tr, y_tr)
+        if progress:
+            progress(90)
 
         acc_bi = float(self._knn_bi.score(X_bi_te, y_te))
         acc_me = float(self._knn_me.score(X_me_te, y_te))
@@ -185,6 +199,8 @@ class PipelineController:
             )
 
         self._models_trained = True
+        if progress:
+            progress(100)
         self._log("======== Full analysis finished ========")
 
     def verify_single_image(self, image_path: Path) -> SingleImageVerificationResult:

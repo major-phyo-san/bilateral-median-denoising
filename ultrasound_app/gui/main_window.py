@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QObject, pyqtSignal, QThread
 from PyQt6.QtGui import QAction, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
+    QProgressBar,
 )
 
 from ultrasound_app.core.dataset_layout import (
@@ -142,6 +143,12 @@ class MainWindow(QMainWindow):
             self._runner(self._controller.run_full_analysis, on_success=self._sync_metrics_table)
         )
         layout.addWidget(self._btn_run_full)
+
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(False)
+        layout.addWidget(self._progress_bar)
 
         self._refresh_run_enabled_state()
         return box
@@ -349,17 +356,92 @@ class MainWindow(QMainWindow):
 
     def _runner(self, fn, on_success=None):
         def wrapped() -> None:
+            # disable UI while running
+            self._btn_run_full.setEnabled(False)
+            self._progress_bar.setVisible(True)
+            self._progress_bar.setValue(0)
+
+            class Worker(QObject):
+                progress = pyqtSignal(int)
+                log = pyqtSignal(str)
+                finished = pyqtSignal()
+                error = pyqtSignal(str)
+
+                def __init__(self, fn):
+                    super().__init__()
+                    self._fn = fn
+
+                def run(self) -> None:
+                    try:
+                        def progress_cb(p: int) -> None:
+                            try:
+                                self.progress.emit(int(p))
+                            except Exception:
+                                pass
+
+                        try:
+                            # call with progress callback if supported
+                            self._fn(progress=progress_cb)
+                        except TypeError:
+                            self._fn()
+                    except Exception as e:
+                        self.error.emit(str(e))
+                    else:
+                        self.finished.emit()
+
+            worker = Worker(fn)
+            # route logs emitted from the controller back to the GUI thread
+            worker.log.connect(self._append_log)
+            original_log = getattr(self._controller, "_log", None)
+            # replace controller log with a thread-safe emitter
             try:
-                fn()
-            except RuntimeError as e:
-                QMessageBox.warning(self, "Pipeline", str(e))
-            except Exception as e:
-                QMessageBox.critical(self, "Pipeline", str(e))
-            else:
+                self._controller._log = lambda msg: worker.log.emit(msg)
+            except Exception:
+                original_log = None
+            thread = QThread()
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+
+            worker.progress.connect(self._on_background_progress)
+
+            def _on_error(msg: str) -> None:
+                QMessageBox.critical(self, "Pipeline", msg)
+                thread.quit()
+                thread.wait()
+                self._progress_bar.setVisible(False)
+                self._btn_run_full.setEnabled(True)
+                # restore controller log
+                if original_log is not None:
+                    try:
+                        self._controller._log = original_log
+                    except Exception:
+                        pass
+
+            def _on_finished() -> None:
+                thread.quit()
+                thread.wait()
+                self._progress_bar.setValue(100)
+                self._progress_bar.setVisible(False)
+                self._btn_run_full.setEnabled(True)
                 if on_success:
                     on_success()
+                # restore controller log
+                if original_log is not None:
+                    try:
+                        self._controller._log = original_log
+                    except Exception:
+                        pass
+
+            worker.error.connect(_on_error)
+            worker.finished.connect(_on_finished)
+
+            thread.start()
 
         return wrapped
+
+    def _on_background_progress(self, pct: int) -> None:
+        self._progress_bar.setValue(pct)
+        self.statusBar().showMessage(f"Running analysis… {pct}%")
 
     def _on_about(self) -> None:
         QMessageBox.about(
